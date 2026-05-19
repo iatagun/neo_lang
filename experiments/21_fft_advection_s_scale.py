@@ -72,7 +72,7 @@ parser.add_argument("--eval_steps",   type=int,   default=100)
 parser.add_argument("--save_every",   type=int,   default=500)
 parser.add_argument("--out_dir",      default=None)
 parser.add_argument("--ckpt_dir",     default=None)
-args = parser.parse_args()
+args, _unknown = parser.parse_known_args()
 
 if args.quick:
     args.tokens    = 100e6
