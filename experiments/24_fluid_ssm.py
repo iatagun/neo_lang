@@ -509,7 +509,8 @@ def train(name: str, model: nn.Module, token_budget: int,
     best_ckpt = os.path.join(ckpt_dir, f"24_{name.replace('-','_')}_best.pt")
     history   = []
     t0        = time.time()
-    accum_loss = 0.0
+    accum_loss      = 0.0
+    steps_since_log = 0
 
     optimizer.zero_grad(set_to_none=True)
 
@@ -542,21 +543,24 @@ def train(name: str, model: nn.Module, token_budget: int,
         scaler.step(optimizer)
         scaler.update()
         optimizer.zero_grad(set_to_none=True)
+        steps_since_log += 1
 
         if step % args.log_every == 0:
-            elapsed = time.time() - t0
-            tput    = (step + 1) * eff_batch / max(1.0, elapsed)
-            tok_B   = (step + 1) * eff_batch / 1e9
+            elapsed   = time.time() - t0
+            tput      = (step + 1) * eff_batch / max(1.0, elapsed)
+            tok_B     = (step + 1) * eff_batch / 1e9
+            avg_loss  = accum_loss / max(1, steps_since_log)
             print(
                 f"  {name}  step={step:5d}/{total_steps}"
                 f"  tok={tok_B:.2f}B"
-                f"  loss={accum_loss:.3f}"
+                f"  loss={avg_loss:.3f}"
                 f"  lr={lr:.2e}"
                 f"  tput={tput/1e3:.0f}K tok/s"
                 f"  t={elapsed/60:.0f}m",
                 flush=True
             )
             accum_loss = 0.0
+            steps_since_log = 0
 
         if step % args.eval_every == 0 or step == total_steps - 1:
             val_ppl = evaluate(model, val_stream, args.eval_steps)
