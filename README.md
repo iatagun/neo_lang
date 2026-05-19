@@ -161,6 +161,91 @@ Toplam                              : ~15–17 GB / 102 GB
 
 ---
 
+### Exp 21–24 — FFT Adveksiyon → Selective SSM (Büyük Ölçek, 1B Token)
+
+> OpenWebText + BPE (vocab=50257), GTX 1650 / Colab A100, WSD lr schedule.
+
+#### Exp 21 — Sabit FFT Kernel, S Ölçeği
+
+| Model | d | Params | val_ppl @1B | Notlar |
+|---|---|---|---|---|
+| FluidLM-S (FFT) | 768 | 97.9M | 63.66 | Sabit FFT kernel — içerik bağımsız |
+| GPT-S | 768 | 124.4M | **45.80** | Referans |
+
+**Analiz:** Sabit FFT kerneli her token için aynı frekans karışımı uyguluyor. Eğitim sonrası katman profili: çoğu katmanda `peak_freq=0` (DC bileşen baskın), `nu_mean=0.0144` çok düşük. Bu, kernelin neredeyse sadece yerel ortalaması üzerinden çalıştığını gösteriyor — attention benzeri içerik-bağımlı routing değil.
+
+#### Exp 22 — Param-Matched FFT (d=896, 125.5M)
+
+| Model | d | Params | val_ppl @1B | Notlar |
+|---|---|---|---|---|
+| FluidLM-S (d=896) | 896 | 125.5M | 59.98 | GPT-S ile param eşitlendi |
+| GPT-S | 768 | 124.4M | **45.80** | Referans |
+
+**Analiz:** d'yi 768'den 896'ya çıkarmak 4.3 PPL iyileştirdi (+parametre büyümesi). Ancak GPT-S ile +14.18 PPL farkı hâlâ kapanmadı. Kök neden: sabit FFT kerneli, içeriğe göre değişmeyen bir routing mekanizması kullanıyor. Daha fazla parametre bu sınırı aşmıyor.
+
+#### Exp 23 — Benchmark: SSM vs FFT Hız Analizi
+
+| Mekanizma | mod | tok/s |
+|---|---|---|
+| FFT Adveksiyon | parallel | ~81K |
+| SSM (Kogge-Stone scan) | parallel | ~75K |
+| SSM (Python döngüsü) | recurrent | ~225× yavaş |
+| SSM tek adım | recurrent | ~4,244 tok/s |
+
+`torch.compile` GTX 1650'de bfloat16 desteklemiyor; A100'de fayda sağlıyor.
+
+#### Exp 24 — Selective SSM: İçerik Bağımlı Mixing (Devam Ediyor)
+
+**Hipotez (RQ9):** Fixed FFT'nin sınırını aşmak için içerik bağımlı A, B, C parametreleri kullanılırsa PPL düşer mi?
+
+**Mimari:**
+- Her token için `dt`, `B_n`, `C_n` giriş vektöründen hesaplanır (Mamba-ilhamlı)
+- Karmaşık pole: `A_ct = −λ + iω`, sürekli-zaman dispersive dinamik
+- Kogge-Stone paralel scan: O(L log L) — tam autograd uyumlu
+- Recurrent inference (`step()`) ile O(1) başına token üretim
+
+**Parametre sayısı:** 99.0M @ d=768, n_ssm=64, 12 katman
+
+**Mevcut sonuçlar (training devam ediyor, A100):**
+
+| Tokens | val_ppl |
+|---|---|
+| 0.25B | 132.97 |
+| 0.49B | 86.40 |
+| 0.74B | **66.17** |
+
+> WSD cosine decay henüz başlamadı (step ~1627'de başlayacak). Final PPL ~54-58 projeksiyonu.
+
+---
+
+## Dürüst Özet Tablo (Mayıs 2026)
+
+| Exp | Model | Mimari | val_ppl @1B | Params | Notlar |
+|---|---|---|---|---|---|
+| exp16 | FluidLM k=4 | multi-hop gradyan | 99.80 | ~96M | RF=48 token |
+| exp17 | FluidLM FFT | Helmholtz basınç | 99.86 | ~96M | basınç darboğaz değil |
+| exp18 | FluidLM k=8 | RF × 2 | 96.63 | ~96M | RF=96 token |
+| exp21 | FluidLM FFT-S | sabit FFT kernel | 63.66 | 97.9M | DC baskın |
+| exp22 | FluidLM FFT-S | sabit FFT, d=896 | 59.98 | 125.5M | param-matched |
+| exp24 | FluidSSM-S | selective SSM | **~55-58?** | 99.0M | devam ediyor |
+| — | **GPT-S** | MHA | **45.80** | 124.4M | **referans** |
+
+**Temel bulgular (dürüst değerlendirme):**
+
+1. **NS tabanlı FluidLM, GPT-S'ye henüz yetişemedi.** En iyi sonuç (exp22: 59.98) GPT-S'den +14.18 PPL geride. Bu fark istatistiksel gürültü değil, gerçek bir performans açığı.
+
+2. **Receptive field darboğazı.** exp14-18 serisi gösterdi ki FluidLM'deki en güçlü iyileştirici hop_k (görülen token sayısı). Ancak GPT-S'nin 1024-token attention'ına eşdeğer RF için impratik hop değerleri gerekiyor.
+
+3. **Sabit FFT kernel içerik bağımsız.** exp21-22 analizi: çoğu katman DC-baskın frekans profili öğrendi. Bu mimarinin içerik-bağımlı routing yapamadığını gösteriyor.
+
+4. **Selective SSM umut vadediyor (exp24).** 0.74B tokenda val_ppl=66.17 — exp21 (63.66 @1B) ile rekabetçi, decay henüz başlamadı. İçerik bağımlılığının gerçekten fark yaratıp yaratmadığı eğitim bitince netleşecek.
+
+5. **Emergent fiziksel yapı tutarlı.** ν gradyanı (erken katman düşük, geç katman yüksek) hem char-level hem BPE ölçeğinde yeniden görüldü. Model bunu söylenmeden keşfetti.
+
+6. **Parametre verimliliği gerçek.** NS routing 48 parametre ile ~28M parametrelik MHA'nın işini +0.32 PPL ile yapabiliyor (exp10 izolasyon testi, char-level). Ancak bu, BPE ölçeğinde doğrulanmayı bekliyor.
+
+---
+
 ## Kurulum
 
 ```bash

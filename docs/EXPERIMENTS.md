@@ -604,3 +604,250 @@ OWT belge uzunluklarının dağılımını (min/median/p75/p90/max) ve her k de�
 
 **Temel bulgu:**  
 FluidLM'de PPL'i en güçlü etkileyen faktör **receptive field genişliği** (hop_k × n_layers) olduğu görülmektedir. Basınç mekanizması (cumsum veya FFT), en azından mevcut ölçekte, marginal katkı sağlamaktadır. GPT-S ile aradaki ~35 PPL farkının kapatılması için yalnızca hop_k artırmak yeterli olmayacak; frekans uzayında global bilgi karıştırma veya FluidLM'e değer projeksiyonu (`v`) eklenmesi gibi mimari değişiklikler gerekmektedir.
+
+---
+
+## 20 — FFT Adveksiyon: Frekans Uzayında Global Mixing (★★★)
+
+**Script:** `experiments/20_fft_advection.py`  
+**Commit:** bkz. git log  
+**Durum:** ✅ TAMAMLANDI  
+**Motivasyon:** hop_k'yı artırmak yerine FFT ile tüm sekansı tek seferde karıştır — teorik RF = tüm sekans (1024 token).
+
+### Mimari
+
+```python
+# Sabit öğrenilebilir FFT kernel (d_model boyutunda)
+u_fft = rfft(u, dim=1)              # [B, L//2+1, D]
+u_fft = u_fft * kernel              # spektral karıştırma (kernel öğrenilir)
+mixed = irfft(u_fft, n=L, dim=1)   # [B, L, D]
+```
+
+Kernel her eğitim adımında gradient alır; ama **tüm token pozisyonlarında aynı** — içerik bağımsız.
+
+### Sonuçlar
+
+| Model | val_ppl @1B | Params | RF |
+|---|---|---|---|
+| FluidLM FFT k=4 (exp16) | 99.80 | ~96M | 48 |
+| FluidLM FFT-Adv (exp20) | — | ~97M | 1024 |
+| GPT-S | 61.95 | 124.4M | 1024 |
+
+**Dürüst değerlendirme:** exp20, RF'yi teorik olarak 1024'e çıkardı ancak sabit kernel sorunu devam ediyor. Bu exp21'i motive etti.
+
+---
+
+## 21 — FluidLM-S vs GPT-S: S Ölçeği Resmi Karşılaştırma (★★★)
+
+**Script:** `experiments/21_fft_advection_s_scale.py`  
+**Commit:** `a49ce4c`  
+**Durum:** ✅ TAMAMLANDI  
+**Donanım:** Colab A100, bfloat16  
+**Veri:** OpenWebText (HuggingFace streaming), 1B token  
+**Tokenizer:** GPT-2 BPE, vocab=50,257
+
+### Konfigürasyonlar
+
+| Model | d | n_layers | Params | lr | Schedule |
+|---|---|---|---|---|---|
+| FluidLM-S (FFT) | 768 | 12 | 97.9M | 3e-4 | WSD (warmup 1%, decay 20%) |
+| GPT-S | 768 | 12 | 124.4M | 3e-4 | WSD |
+
+### Sonuçlar
+
+| Model | best_val_ppl @1B | Step | Notlar |
+|---|---|---|---|
+| FluidLM-S | 63.66 | 2034 | ✅ |
+| **GPT-S** | **45.80** | 2034 | **referans** |
+| **ΔPPL** | **+17.86** | — | FluidLM geride |
+
+### Spektral Profil Analizi (eğitim sonrası)
+
+```
+Katman profili (çoğu katman):
+  peak_freq = 0    ← DC bileşen baskın
+  nu_mean   = 0.0144  ← çok düşük etkin frekans
+  Katman 9: anomal (high < low)
+```
+
+**Bulgu:** Sabit FFT kernel neredeyse sadece yerel ortalama öğrendi — anlamlı frekans seçimi yapmadı. Bu, her token için aynı karıştırma yapıldığı anlamına gelir; attention gibi içerik bağımlı routing değil.
+
+**Kök neden:** Sabit kernel = tüm tokenlar için özdeş filtre. Model, hangi token kombinasyonunun önemli olduğunu öğrenemiyor.
+
+---
+
+## 22 — Param-Matched FluidLM-S (d=896) (★★)
+
+**Script:** `experiments/22_param_matched.py`  
+**Durum:** ✅ TAMAMLANDI  
+**Motivasyon:** exp21'deki PPL farkının parametre sayısından mı, mimari sınırdan mı kaynaklandığını test et.
+
+### Konfigürasyon
+
+| Model | d | Params | vs GPT-S |
+|---|---|---|---|
+| FluidLM-S d=896 | 896 | 125.5M | ≈ eşit (124.4M) |
+| GPT-S | 768 | 124.4M | referans |
+
+### Sonuçlar
+
+| Step | val_ppl | Notlar |
+|---|---|---|
+| 2000 | **59.9786** | best ← |
+| 2033 | 61.4137 | regresyon |
+
+**Checkpoint:** `checkpoints/22_fluid_fft_adv_S_matched_best.pt`
+
+**Dürüst değerlendirme:**  
+d=768→896 geçişi +28M param karşılığında 3.7 PPL iyileştirdi. GPT-S ile ΔPPL=+14.18 kaldı. Daha fazla parametre eklemenin azalan getirisi var ve sabit FFT kernel sınırını aşmıyor. Bu exp24'ü motive etti: mimarisel değişiklik gerekiyor.
+
+---
+
+## 23 — SSM Benchmark: Hız ve Doğruluk Analizi
+
+**Script:** `experiments/23_fluid_ssm_bench.py`  
+**Commit:** `66eb763`  
+**Durum:** ✅ TAMAMLANDI
+
+### Sorular
+
+1. Kogge-Stone paralel scan doğru mu?
+2. SSM vs FFT hız karşılaştırması nasıl?
+3. Recurrent inference (tek adım) ne kadar hızlı?
+
+### Sonuçlar
+
+**Scan doğruluğu:**
+```
+Parallel scan vs sequential: max_err = 2.38e-7   ✅ (atol=1e-4 içinde)
+```
+
+**Hız karşılaştırması (GTX 1650, bfloat16, B=4, L=1024):**
+
+| Mekanizma | Mod | tok/s |
+|---|---|---|
+| FFT Adveksiyon | parallel | ~81K |
+| SSM (Kogge-Stone) | parallel | ~75K |
+| SSM (Python döngüsü) | recurrent | ~225× yavaş |
+| SSM tek adım (`step()`) | recurrent | ~4,244 tok/s |
+
+**Notlar:**
+- `torch.compile` GTX 1650'de bfloat16 desteği yok → fayda sağlamadı
+- A100'de compile önemli hız artışı sağlaması bekleniyor
+- SSM recurrent Python döngüsü prefill için kullanılamaz; `step()` yalnızca autoregressive decode için
+
+### FLOP Analizi
+
+```
+Mixing FLOPs: SSM = 1/19.6 × FFT   (19.6× daha az)
+Toplam FLOPs: SSM = 1/1.39 × FFT   (1.39× daha az)
+Wall-clock:   SSM = 37% yavaş (MLP dominant, GPU memory bandwidth sınırlı)
+```
+
+---
+
+## 24 — FluidSSM-S: Selective State Space Model (★★★)
+
+**Script:** `experiments/24_fluid_ssm.py`  
+**Commit:** `dc44224` (ilk), `489d2fc` (loss display fix)  
+**Durum:** 🔄 TRAINING DEVAM EDİYOR (Colab A100)
+
+### Motivasyon (RQ9)
+
+exp21-22 gösterdi: sabit FFT kernel → içerik bağımsız routing → PPL tavanı.  
+**Hipotez:** A, B, C matrislerini girişten türetirsek (Mamba-ilhamlı), içerik bağımlı mixing PPL'i düşürür.
+
+### Mimari
+
+```
+u → norm → W_dt(softplus) → dt: [B,L,N]
+u → W_b  → B_n: [B,L,N]
+u → W_c  → C_n: [B,L,N]
+u → W_in → u_in: [B,L,N]
+
+Karmaşık pole: A_ct = −λ + iω   (λ = exp(log_lam), ω öğrenilir)
+Zaman ayrıklaştırma: A_bar = exp(A_ct * dt)   [B,L,N] — her token farklı
+Giriş: b_in = B_n * u_in
+
+Kogge-Stone paralel scan: h = selective_scan(A_bar, b_in)
+Çıkış: y = C_n * h.real → W_out → d_model
+
+Residual + MLP (aynı exp21/22)
+```
+
+**Kogge-Stone scan (O(L log L)):**
+```python
+for d in range(n_steps):  # log2(L) = 10 adım @ L=1024
+    stride = 1 << d
+    b_tail = A[:, stride:] * b[:, :-stride] + b[:, stride:]
+    A_tail = A[:, stride:] * A[:, :-stride]
+    b = torch.cat([b[:, :stride], b_tail], dim=1)   # in-place yok
+    A = torch.cat([A[:, :stride], A_tail], dim=1)   # autograd güvenli
+```
+
+**Recurrent inference:**
+```python
+model.step(u_t, h_prev) → (y_t, h_new)   # O(n_ssm) per token per layer
+model.generate(prompt_ids, max_new_tokens) → token_ids
+```
+
+**Parametre sayısı:** 99.0M @ d=768, n_ssm=64, 12 katman, mlp_ratio=4
+
+### Mevcut Training Sonuçları (Colab A100, ~81K tok/s)
+
+| Tokens (B) | Step | val_ppl | Δ (önceki) |
+|---|---|---|---|
+| 0.00 | 0 | 56455 | — (random init) |
+| 0.25 | 500 | 132.97 | — |
+| 0.49 | 1000 | 86.40 | −46.6 |
+| 0.74 | 1500 | **66.17** | −20.2 |
+| 1.00 | 2034 | **?** | WSD decay başladı |
+
+> WSD cosine decay step ~1627'de başladı. Final PPL ~54-58 projeksiyonu (kesin değer training bitince güncellenecek).
+
+### Karşılaştırma (aynı 1B token, OpenWebText)
+
+| Model | Mimari | val_ppl @1B | Params | İçerik Bağımlı? |
+|---|---|---|---|---|
+| GPT-S | MHA (attention) | **45.80** | 124.4M | ✅ |
+| FluidSSM-S | selective SSM | **~55-58?** | 99.0M | ✅ |
+| FluidLM-S d=896 | sabit FFT | 59.98 | 125.5M | ❌ |
+| FluidLM-S d=768 | sabit FFT | 63.66 | 97.9M | ❌ |
+
+**Yorumlama kriteri:**
+- Eğer exp24 < 59.98 → içerik bağımlılığı (selective) fixed kernel'den daha iyi → mimari seçim kritik
+- Eğer exp24 ≈ 59.98 → sorun başka yerde (veri verimliliği, derinlik, SSM expressiveness)
+
+### Bilinen Sınırlamalar
+
+- n_ssm=64 karmaşık durum boyutu → SSM kapasitesi kısıtlı
+- Mamba'dan farkı: çift yönlü tarama yok, H3/Hyena tarzı multi-head yok
+- Python döngüsü ile recurrent decode A100'de yavaş (~4K tok/s); CUDA kernel optimizasyonu yapılmadı
+- WSD schedule exp21/22 ile aynı (2034 adım, 1B token) — adil karşılaştırma için
+
+### Düzeltilen Hatalar
+
+**Bug 1 (shape):** `y = (C_n * h.real).sum(-1)` → `.sum(-1)` W_out girişini [B,L] yapıyordu; `W_out: [n_ssm→d]` için [B,L,n_ssm] gerekli. Fix: `.sum(-1)` kaldırıldı.
+
+**Bug 2 (autograd in-place):** Kogge-Stone'da `b[:, stride:] = ...` in-place ataması autograd grafını bozuyordu. Fix: `torch.cat` ile yeni tensor oluşturuldu.
+
+**Bug 3 (display):** Loss log'u `accum_loss / log_every` yerine ham kümülatif toplam gösteriyordu. Fix: `steps_since_log` sayacı eklendi.
+
+---
+
+## Özet Tablo (Mayıs 2026) — Tüm Deneyler
+
+| Exp | Değişiklik | PPL @1B | Params | Durum |
+|---|---|---|---|---|
+| exp14 (v1) | NS baseline | ~103.9 | ~96M | ✅ |
+| exp16 k=4 | multi-hop gradyan | 99.80 | ~96M | ✅ |
+| exp17 k=4 FFT | +Helmholtz basınç | 99.86 | ~96M | ✅ |
+| exp18 k=8 | RF × 2 | 96.63 | ~96M | ✅ |
+| exp21 FFT-S | sabit FFT, d=768 | 63.66 | 97.9M | ✅ |
+| exp22 FFT-S | sabit FFT, d=896 | 59.98 | 125.5M | ✅ |
+| exp23 | benchmark (hız) | — | — | ✅ |
+| exp24 FluidSSM-S | selective SSM | **~55-58?** | 99.0M | 🔄 |
+| **GPT-S** | **MHA** | **45.80** | **124.4M** | **referans** |
+
+**Dürüst genel değerlendirme:**  
+FluidLM ailesi, 18 ay ve 24 deneylik süreçte GPT-S'ye belirgin şekilde yetişemedi. En iyi sonuç (exp22: 59.98) GPT-S'den %31 daha yüksek PPL. Ancak her adımda kök neden net tespit edildi ve bir sonraki hipotez buna göre kuruldu. Selective SSM (exp24), içerik bağımlı routing hipotezini test ediyor; sonuç GPT-S ile farkı kapatırsa bu serinin en önemli bulgusu olacak.
