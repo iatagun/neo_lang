@@ -25,6 +25,10 @@
 #   python experiments/24_fluid_ssm.py
 #   python experiments/24_fluid_ssm.py --quick          # 100M debug
 #   python experiments/24_fluid_ssm.py --d_model 896    # param-matched
+#   python experiments/24_fluid_ssm.py --drive          # Colab: Drive'a kalıcı kaydet
+#
+# Colab session koparsa: aynı komutu --drive ile tekrar çalıştırın —
+# checkpoint Drive'da bulunursa otomatik kaldığı adımdan devam eder.
 #
 # Çıktı:
 #   results/24_fluid_ssm.json
@@ -74,6 +78,9 @@ parser.add_argument("--eval_steps",   type=int,   default=100)
 parser.add_argument("--save_every",   type=int,   default=500)
 parser.add_argument("--out_dir",      default=None)
 parser.add_argument("--ckpt_dir",     default=None)
+parser.add_argument("--drive",        action="store_true",
+                    help="Colab: results/checkpoints Google Drive'a kaydedilir "
+                         "(session kopsa da ilerleme kalıcı olur)")
 # Referans sonuçlar
 parser.add_argument("--gpt_ref_ppl",   type=float, default=45.8010)
 parser.add_argument("--fft_ref_ppl",   type=float, default=63.6600,
@@ -511,10 +518,26 @@ def train(name: str, model: nn.Module, token_budget: int,
     t0        = time.time()
     accum_loss      = 0.0
     steps_since_log = 0
+    resume_step     = 0
+
+    # ── Resume: mevcut checkpoint varsa yükle (Colab session kopmasına karşı) ──
+    if os.path.exists(best_ckpt):
+        print(f"  [Resume] {best_ckpt} bulundu, yükleniyor...")
+        resume_ckpt = torch.load(best_ckpt, map_location=device, weights_only=True)
+        model.load_state_dict(resume_ckpt["model_state"])
+        optimizer.load_state_dict(resume_ckpt["optimizer_state"])
+        resume_step = resume_ckpt.get("step", 0) + 1
+        best_ppl    = resume_ckpt.get("val_ppl", float("inf"))
+        print(f"  [Resume] step={resume_step}/{total_steps}  "
+              f"tok={resume_step*eff_batch/1e9:.2f}B  best_ppl={best_ppl:.4f}")
+        skip_batches = resume_step * args.grad_accum
+        print(f"  [Resume] veri akışı {skip_batches:,} micro-batch ileri sarılıyor...")
+        for _ in range(skip_batches):
+            train_stream.get_batch(args.batch_size, args.seq_len)
 
     optimizer.zero_grad(set_to_none=True)
 
-    for step in range(total_steps):
+    for step in range(resume_step, total_steps):
         # WSD schedule
         if step < warmup:
             lr = args.lr * (step + 1) / max(1, warmup)
@@ -624,8 +647,23 @@ def train(name: str, model: nn.Module, token_budget: int,
 if __name__ == "__main__":
     SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
     REPO_ROOT  = os.path.dirname(SCRIPT_DIR)
-    out_dir    = args.out_dir  or os.path.join(REPO_ROOT, "results")
-    ckpt_dir   = args.ckpt_dir or os.path.join(REPO_ROOT, "checkpoints")
+
+    if args.drive:
+        try:
+            from google.colab import drive
+            drive.mount("/content/drive")
+            DRIVE_DIR = "/content/drive/MyDrive/fluidlm_ssm"
+            out_dir   = args.out_dir  or os.path.join(DRIVE_DIR, "results")
+            ckpt_dir  = args.ckpt_dir or os.path.join(DRIVE_DIR, "checkpoints")
+            print(f"[Drive] Kalıcı depolama aktif: {DRIVE_DIR}")
+        except ImportError:
+            print("[Drive] google.colab bulunamadı — yerel dizinler kullanılacak.")
+            out_dir  = args.out_dir  or os.path.join(REPO_ROOT, "results")
+            ckpt_dir = args.ckpt_dir or os.path.join(REPO_ROOT, "checkpoints")
+    else:
+        out_dir  = args.out_dir  or os.path.join(REPO_ROOT, "results")
+        ckpt_dir = args.ckpt_dir or os.path.join(REPO_ROOT, "checkpoints")
+
     os.makedirs(out_dir,  exist_ok=True)
     os.makedirs(ckpt_dir, exist_ok=True)
 
