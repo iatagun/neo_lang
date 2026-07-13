@@ -99,6 +99,10 @@ torch.manual_seed(args.seed)
 random.seed(args.seed)
 
 device   = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+if device.type == "cpu":
+    print("[UYARI] CUDA bulunamadı, CPU'da çalışıyor — 1B token eğitimi CPU'da "
+          "günler/haftalar sürer. Colab'da Runtime > Change runtime type > "
+          "GPU (T4/A100) seçip yeniden başlatın.")
 USE_BF16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
 DTYPE    = torch.bfloat16 if USE_BF16 else torch.float32
 AUTOCAST = nullcontext() if DTYPE == torch.float32 else \
@@ -649,15 +653,27 @@ if __name__ == "__main__":
     REPO_ROOT  = os.path.dirname(SCRIPT_DIR)
 
     if args.drive:
-        try:
-            from google.colab import drive
-            drive.mount("/content/drive")
-            DRIVE_DIR = "/content/drive/MyDrive/fluidlm_ssm"
+        DRIVE_ROOT = "/content/drive/MyDrive"
+        if not os.path.isdir(DRIVE_ROOT):
+            # `!python script.py` bir alt-process'te çalışır; bu context'te
+            # drive.mount() ipykernel'e erişemez ve AttributeError fırlatır.
+            # Bu yüzden mount'u burada değil, önce ayrı bir hücrede deneriz.
+            try:
+                from google.colab import drive
+                drive.mount("/content/drive")
+            except Exception as e:
+                print(f"[Drive] Otomatik mount başarısız ({type(e).__name__}: {e})")
+                print("[Drive] '!python ...' ile çalıştırıyorsanız önce ayrı bir "
+                      "hücrede şunu çalıştırın:")
+                print("        from google.colab import drive; drive.mount('/content/drive')")
+                print("[Drive] Sonra bu scripti --drive ile tekrar başlatın.")
+        if os.path.isdir(DRIVE_ROOT):
+            DRIVE_DIR = os.path.join(DRIVE_ROOT, "fluidlm_ssm")
             out_dir   = args.out_dir  or os.path.join(DRIVE_DIR, "results")
             ckpt_dir  = args.ckpt_dir or os.path.join(DRIVE_DIR, "checkpoints")
             print(f"[Drive] Kalıcı depolama aktif: {DRIVE_DIR}")
-        except ImportError:
-            print("[Drive] google.colab bulunamadı — yerel dizinler kullanılacak.")
+        else:
+            print("[Drive] Drive bağlı değil — yerel (ephemeral) dizinler kullanılacak.")
             out_dir  = args.out_dir  or os.path.join(REPO_ROOT, "results")
             ckpt_dir = args.ckpt_dir or os.path.join(REPO_ROOT, "checkpoints")
     else:
