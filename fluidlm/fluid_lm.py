@@ -81,6 +81,9 @@ class FluidLM(nn.Module):
         Minimum layers to run even in adaptive mode.
     dropout : float
         Embedding dropout rate.
+    pressure_norm : str
+        'prefix' (default, causal) or 'global' (legacy, leaks the future;
+        see FluidLayer).
     """
 
     def __init__(
@@ -98,6 +101,7 @@ class FluidLM(nn.Module):
         dropout: float = 0.1,
         causal: bool = True,
         mlp_ratio: int = 4,
+        pressure_norm: str = "prefix",
     ):
         super().__init__()
 
@@ -114,7 +118,8 @@ class FluidLM(nn.Module):
         # ── Navier-Stokes layers (her biri: NS sublayer + MLP sublayer) ─────
         self.layers = nn.ModuleList([
             FluidLayer(d_model, nu=nu, dt=dt, alpha=alpha, integrator=integrator,
-                       causal=causal, mlp_ratio=mlp_ratio, dropout=dropout)
+                       causal=causal, mlp_ratio=mlp_ratio, dropout=dropout,
+                       pressure_norm=pressure_norm)
             for _ in range(n_layers)
         ])
         # ── Output ───────────────────────────────────────────────────────

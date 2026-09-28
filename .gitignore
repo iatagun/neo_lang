@@ -38,6 +38,7 @@ wandb/
 data/
 *.txt
 !README.md
+!requirements*.txt
 
 # ── Jupyter ────────────────────────────────────────────────────────────────────
 .ipynb_checkpoints/

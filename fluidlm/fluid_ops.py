@@ -21,6 +21,10 @@ Operators implemented
   laplacian(u)           ∂²u/∂x²      central difference, O(h²)
   divergence(u)          Σ_d ∂u_d/∂x  scalar field [B,L]
   solve_poisson(rhs)     ∇²p = rhs    exact spectral solve via FFT
+  causal_rms_normalize   prefix-only scale normalisation (no future leak)
+
+Note: solve_poisson uses periodic FFT over the whole sequence, so it is NOT
+causal.  Use it only with causal=False (analysis / non-autoregressive tasks).
 """
 
 import math
@@ -83,6 +87,22 @@ def divergence(u: torch.Tensor, causal: bool = False) -> torch.Tensor:
     u : [B, L, D]  →  div(u) : [B, L]
     """
     return gradient(u, causal=causal).mean(dim=-1)
+
+
+def causal_rms_normalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """
+    Scale-normalise a [B, L] signal without looking at future positions.
+
+        out[i] = x[i] / (rms(x[0..i]).detach() + eps)
+
+    Replaces ``x / x.std(dim=1)``: that statistic is computed over the whole
+    sequence, so position i's output depended on tokens > i (a causality leak
+    that also makes training-time and generation-time values disagree).
+    The scale is detached, matching the previous behaviour.
+    """
+    n = torch.arange(1, x.shape[1] + 1, device=x.device, dtype=x.dtype)
+    rms = (torch.cumsum(x.detach() ** 2, dim=1) / n).sqrt()
+    return x / (rms + eps)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

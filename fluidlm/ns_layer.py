@@ -35,7 +35,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .fluid_ops import gradient, laplacian, divergence, solve_poisson
+from .fluid_ops import (
+    gradient, laplacian, divergence, solve_poisson, causal_rms_normalize,
+)
+
+PRESSURE_NORMS = ("prefix", "global")
 
 
 class FluidLayer(nn.Module):
@@ -56,6 +60,11 @@ class FluidLayer(nn.Module):
     integrator : str
         'euler' or 'rk4'.  RK4 is recommended for production; Euler is
         useful for fast prototyping.
+    pressure_norm : str
+        Causal-mode pressure normalisation.  'prefix' (default) uses a
+        prefix-only RMS and is strictly causal.  'global' is the legacy
+        whole-sequence std, which leaks future tokens into earlier
+        positions; keep it only to reproduce old results / run ablations.
     """
 
     def __init__(
@@ -68,11 +77,15 @@ class FluidLayer(nn.Module):
         causal: bool = True,
         mlp_ratio: int = 4,
         dropout: float = 0.0,
+        pressure_norm: str = "prefix",
     ):
         super().__init__()
+        if pressure_norm not in PRESSURE_NORMS:
+            raise ValueError(f"pressure_norm must be one of {PRESSURE_NORMS}, got {pressure_norm!r}")
         self.d_model    = d_model
         self.integrator = integrator
         self.causal     = causal
+        self.pressure_norm = pressure_norm
 
         self.log_nu      = nn.Parameter(torch.tensor(math.log(nu)))
         self.log_dt      = nn.Parameter(torch.tensor(math.log(dt)))
@@ -122,6 +135,24 @@ class FluidLayer(nn.Module):
         """Learned scaling factor for pressure gradient contribution (always positive)."""
         return self.log_p_scale.exp()
 
+    def _pressure(self, adv: torch.Tensor) -> torch.Tensor:
+        """Pressure field p from the advection term.  adv [B, L, D] → p [B, L]."""
+        if self.causal:
+            # Causal pressure: cumulative sum of divergence (left-to-right only).
+            # Normalise the cumsum BEFORE dividing by alpha so that alpha is NOT
+            # cancelled by std(cumsum/alpha) = std(cumsum)/alpha.
+            div_adv = divergence(adv, causal=True)               # [B, L]
+            cumsum  = torch.cumsum(-div_adv, dim=1)              # [B, L]
+            if self.pressure_norm == "prefix":
+                cumsum = causal_rms_normalize(cumsum)            # strictly causal
+            else:  # "global": legacy, leaks future tokens
+                cumsum = cumsum / (cumsum.std(dim=1, keepdim=True).detach() + 1e-6)
+            return cumsum / (self.alpha + 1e-6)                  # alpha still in gradient path
+        # Non-causal: spectral FFT Poisson solve (periodic BCs).
+        rhs_p = -divergence(adv, causal=False)
+        p = solve_poisson(rhs_p, alpha=self.alpha)
+        return p / (p.std(dim=1, keepdim=True).detach() + 1e-6)
+
     # ── Compressible NS right-hand side  F(u) = −(u·∇)u − ∇p + ν∇²u ────────
 
     def _rhs(self, u: torch.Tensor) -> torch.Tensor:
@@ -156,21 +187,27 @@ class FluidLayer(nn.Module):
 
         Advection  −(u·∇)u
         ───────────────────
-        Transport speed = tanh(‖u‖₂) ∈ (0,1):  bounds the Reynolds number,
-        prevents norm explosion, keeps dynamics in the laminar regime.
+        Transport speed is content-dependent and bounded:
 
-            speed  = tanh(‖u[b,i,:]‖₂)         [B, L, 1]
-            adv    = speed · ∂u/∂x              [B, L, D]
+            speed  = tanh(q_i · k_{i-1} / √d_k)  [B, L, 1]
+            adv    = speed · ∂u/∂x                [B, L, D]
 
-        Pressure  −∇p  (global long-range coupling)
-        ────────────────────────────────────────────
-        p is found by solving the Helmholtz–Poisson equation:
+        Pressure  −∇p
+        ─────────────
+        Non-causal mode: p solves the Helmholtz–Poisson equation
 
             (∇² − α²) p = −mean_d(∂adv_d/∂x)
 
-        The RHS uses the mean over D (scale-invariant divergence proxy).
-        ∇p is then broadcast across all D components, providing isotropic
-        long-range interaction analogous to attention.
+        spectrally over the whole (periodic) sequence — genuinely global,
+        but it sees the future, so it is for analysis only.
+
+        Causal mode: p = cumsum(−div adv).  The causal gradient is a backward
+        difference, so this sum telescopes to −mean_d(adv_i) and ∇p spans
+        only ~2 tokens.  Causal pressure is therefore LOCAL, not
+        attention-like; long-range mixing here comes from the MLP/embeddings
+        (see tests/test_causality.py::test_causal_pressure_is_local).
+        α and p_scale act as two redundant scalars in this mode because p is
+        scale-normalised (kept for checkpoint / ablation compatibility).
 
         Viscosity  ν∇²u  (local smoothing)
         ────────────────────────────────────
@@ -185,20 +222,8 @@ class FluidLayer(nn.Module):
         speed = torch.tanh((q * k_prev).sum(-1, keepdim=True) / (self._d_k ** 0.5))  # [B, L, 1]
         adv   = speed * gradient(u, causal=self.causal)          # [B, L, D]
 
-        # 2. Pressure (long-range coupling) ────────────────────────────────
-        if self.causal:
-            # Causal pressure: cumulative sum of divergence (left-to-right only).
-            # Normalise the cumsum BEFORE dividing by alpha so that alpha is NOT
-            # cancelled by std(cumsum/alpha) = std(cumsum)/alpha.
-            div_adv = divergence(adv, causal=True)               # [B, L]
-            cumsum  = torch.cumsum(-div_adv, dim=1)              # [B, L]
-            cumsum  = cumsum / (cumsum.std(dim=1, keepdim=True).detach() + 1e-6)  # normalise first
-            p = cumsum / (self.alpha + 1e-6)                     # alpha still in gradient path
-        else:
-            # Non-causal: spectral FFT Poisson solve (periodic BCs).
-            rhs_p = -divergence(adv, causal=False)
-            p = solve_poisson(rhs_p, alpha=self.alpha)
-            p = p / (p.std(dim=1, keepdim=True).detach() + 1e-6)  # normalise
+        # 2. Pressure ──────────────────────────────────────────────────────
+        p = self._pressure(adv)                                  # [B, L]
         p_grad = gradient(p.unsqueeze(-1), causal=self.causal)   # [B, L, 1]
         p_grad = self.p_scale * p_grad.expand_as(u)              # [B, L, D]
 

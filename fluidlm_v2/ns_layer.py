@@ -40,6 +40,7 @@ import math
 import torch
 import torch.nn as nn
 
+from fluidlm.fluid_ops import causal_rms_normalize   # single source of truth (v1)
 from .fluid_ops import gradient, laplacian, divergence, solve_poisson
 
 
@@ -129,6 +130,8 @@ class FluidLayer(nn.Module):
         Causal mode: cumulative divergence proxy.
           cumsum normalised *before* alpha division so alpha is not
           cancelled by downstream std normalisation (v1 critical fix).
+          NB: the sum telescopes to −mean_d(adv_i), so causal pressure is
+          local (~2 tokens), not global attention — see fluidlm.FluidLayer.
 
         Viscosity  ν∇²u
         ────────────────
@@ -142,7 +145,7 @@ class FluidLayer(nn.Module):
         if self.causal:
             div_adv = divergence(adv, causal=True)               # [B, L]
             cumsum  = torch.cumsum(-div_adv, dim=1)
-            cumsum  = cumsum / (cumsum.std(dim=1, keepdim=True).detach() + 1e-6)
+            cumsum  = causal_rms_normalize(cumsum)   # prefix-only: no future leak
             p       = cumsum / (self.alpha + 1e-6)
         else:
             rhs_p = -divergence(adv, causal=False)
