@@ -2,6 +2,8 @@
 
 > **Transformer attention'ı elle tasarladı. FluidLM'de bu etkileşim fizikten türüyor.**
 
+> ⚠️ **Erratum (Eylül 2026):** Aşağıdaki iddiaların bir kısmı kod denetiminde çürütüldü: causal modda basınç *global değil yerel*, ve exp07–20 arasındaki bazı scriptler gelecek token'lara sızıntı içeriyor. Kütüphane (`fluidlm/`, `fluidlm_v2/`) düzeltildi; eski sonuçlar için bkz. [Bilinen Sorunlar ve Erratum](#bilinen-sorunlar-ve-erratum).
+
 Standart Transformer'da attention şöyle çalışır:
 ```
 Attention(Q, K, V) = softmax(QKᵀ / √d) · V    ← elle tasarlanmış
@@ -16,6 +18,8 @@ FluidLM'de token etkileşimleri 1-D sıkıştırılamaz Navier-Stokes denklemind
 ```
 
 Basınç alanı `p`, **tüm token dizisinden** aynı anda etkileniyor (Poisson denklemi `∇²p = −∇·adv` ile global). Bu, attention'ın "her token her tokena bakabilir" özelliğini elle tasarlamadan fizikten elde ediyor.
+
+> **Düzeltme:** Bu yalnızca non-causal (periyodik FFT) modda doğru; o mod gelecek token'ları da gördüğü için otoregresif LM'de kullanılamaz. Causal modda `p = cumsum(−div adv)` teleskopik toplamla `−mean_d(adv_i)`'ye indirgenir ve ∇p yalnızca ~2 token kapsar — yani yerel. Ölçüm: `tests/test_causality.py::test_causal_pressure_is_local`.
 
 ---
 
@@ -73,8 +77,12 @@ neo_lang/
 │   ├── 14_industrial_compare.py    # ★★★ BPE + OpenWebText, S/M scale, multi-seed
 │   ├── 14_generate.py              # Eğitilmiş checkpoint'ten metin üretimi
 │   ├── 15_nano_pilot.py            # GTX 1650 uyumlu v1 vs v2 karşılaştırma
+│   ├── 25_conv_ablation.py         # NS alt katmanı vs causal conv vs attention; sızıntı ölçümü
 │   ├── compare_results.py          # Checkpoint okuyucu, karşılaştırma tablosu
 │   └── _param_breakdown.py         # Parametre dökümü (NS=64, MLP=99.5%)
+│
+├── tests/                          # Nedensellik (causality) regresyon testleri — pytest
+│   └── test_causality.py           #   `pip install -r requirements-dev.txt && pytest`
 │
 ├── checkpoints/                    # Kaydedilen ağırlıklar — git'e dahil değil
 │   └── 07_best_model.pt
@@ -234,7 +242,7 @@ Toplam                              : ~15–17 GB / 102 GB
 
 1. **NS tabanlı FluidLM, GPT-S'ye henüz yetişemedi.** En iyi sonuç (exp22: 59.98) GPT-S'den +14.18 PPL geride. Bu fark istatistiksel gürültü değil, gerçek bir performans açığı.
 
-2. **Receptive field darboğazı.** exp14-18 serisi gösterdi ki FluidLM'deki en güçlü iyileştirici hop_k (görülen token sayısı). Ancak GPT-S'nin 1024-token attention'ına eşdeğer RF için impratik hop değerleri gerekiyor.
+2. **Receptive field darboğazı.** exp14-18 serisi gösterdi ki FluidLM'deki en güçlü iyileştirici hop_k (görülen token sayısı). Ancak GPT-S'nin 1024-token attention'ına eşdeğer RF için impratik hop değerleri gerekiyor. *Kök neden (Eylül 2026 denetimi):* causal basınç yerel bir 2-token stencil'e çöküyor, dolayısıyla NS alt katmanının erişimi yalnızca komşu token'lardan ibaret; bu bir hiperparametre değil mekanizma sınırı.
 
 3. **Sabit FFT kernel içerik bağımsız.** exp21-22 analizi: çoğu katman DC-baskın frekans profili öğrendi. Bu mimarinin içerik-bağımlı routing yapamadığını gösteriyor.
 
@@ -242,7 +250,51 @@ Toplam                              : ~15–17 GB / 102 GB
 
 5. **Emergent fiziksel yapı tutarlı.** ν gradyanı (erken katman düşük, geç katman yüksek) hem char-level hem BPE ölçeğinde yeniden görüldü. Model bunu söylenmeden keşfetti.
 
-6. **Parametre verimliliği gerçek.** NS routing 48 parametre ile ~28M parametrelik MHA'nın işini +0.32 PPL ile yapabiliyor (exp10 izolasyon testi, char-level). Ancak bu, BPE ölçeğinde doğrulanmayı bekliyor.
+6. **~~Parametre verimliliği gerçek~~ → doğrulanmadı.** exp10 (48 param vs ~28M MHA, +0.32 PPL) gelecek token'lara sızıntılı `spectral_pressure` kullanıyor; ayrıca char-level Shakespeare'de yerel karıştırma zaten yeterli olabilir. Sızıntısız yeniden ölçüm ve causal-conv baseline'ı için bkz. `experiments/25_conv_ablation.py` ve Erratum bölümü.
+
+---
+
+## Bilinen Sorunlar ve Erratum
+
+*Eylül 2026 kod denetimi. Her madde `tests/test_causality.py` veya `experiments/25_conv_ablation.py` ile yeniden üretilebilir.*
+
+### 1. Causal basınç global değil, yerel
+`p = cumsum(−div adv)` teleskopik toplamla `−mean_d(adv_i)`'ye çöker; `∇p` ≈ 2 token. Euler katmanında token 0'ın etkisi 1–2 token uzakta ~1.5e-2, 3+ token uzakta ~1e-5 (≈1000× küçük). RK4'te iç içe değerlendirmeler erişimi ~10 token'a taşır, sonra söner. "Poisson ile fizikten türeyen global attention" yalnızca non-causal periyodik FFT modunda geçerli — o mod da otoregresif LM'de kullanılamaz.
+
+### 2. Gelecekten sızıntılar
+| Kaynak | Etkilenen | Büyüklük | Durum |
+|---|---|---|---|
+| `cumsum.std(dim=1)` — tüm diziden normalizasyon | `fluidlm/`, `fluidlm_v2/`, exp14, 15, 16 | ~1e-5–1e-4 (logit) | **Kütüphanede düzeltildi** (`causal_rms_normalize`) |
+| Periyodik FFT Poisson (`spectral_pressure`) | exp07, 08, 10, 11, 12, 17, 18, 20, `14_generate` | O(1) (normalize basınçta) | Scriptler **dondurulmuş** (raporlanan sayıları üretti); testte `xfail(strict)` ile işaretli |
+| exp21/22 (`fft_causal_conv`), exp24 (`selective_scan`) | — | sızıntı yok | Testle doğrulandı |
+
+exp21/22'de `spectral_pressure_fft` tanımlı ama hiç çağrılmıyor (statik tarama). exp07–20 tablosundaki sayılar **sızıntısız yeniden ölçülene kadar doğrulanmış sayılmamalı**.
+
+### 3. Ablasyon: NS alt katmanı vs causal conv (char-level, TinyShakespeare)
+`25_conv_ablation.py`, d=192, 4 katman, seq=128, 3000 adım (~12M token), 2 seed, GTX 1650. `val_last` yalnızca pencerenin son pozisyonunun PPL'i — orada gelecek token olmadığı için sızıntısız, modeller arası adil ölçü.
+
+| Varyant | Param | val_ppl (tüm pozisyonlar) | val_ppl_last (sızıntısız) |
+|---|---|---|---|
+| `fluid_prefix` — düzeltilmiş NS | 1.26M | 6.76 | 6.90 |
+| `fluid_global` — eski `std` sızıntısı | 1.26M | 6.79 | 6.94 |
+| `fluid_spectral` — exp07–20 tipi FFT sızıntısı | 1.26M | 6.79 | 7.00 |
+| **`conv` — depthwise causal conv, k=3** | **1.23M** | **5.52** | **5.46** |
+| `gpt` — causal attention (referans) | 1.82M | 5.77 | 5.76 |
+
+**Yorum (bu ölçekle sınırlı):**
+- **NS alt katmanı düz bir k=3 causal konvolüsyondan daha kötü:** PPL 6.76 vs 5.52 (conv %18 daha düşük), üstelik NS biraz daha çok parametreyle. Bu ölçekte fiziksel yapı katkı sağlamıyor. (Seed'ler arası fark ~0.2 PPL; 1.2 PPL'lik boşluk bunun çok üstünde.)
+- **Sızıntı bu ölçekte fark edilir biçimde kullanılmamış:** `fluid_prefix` ile `fluid_global`/`fluid_spectral` arasındaki fark (≤0.05 PPL) seed gürültüsünün içinde. Sızıntı kodda gerçek ve test edilebilir, ama bu küçük modelde PPL'i şişirmemiş. Büyük ölçekte bunun geçerli olduğu **gösterilmedi**.
+- Caveat: char-level, küçük model, kısa eğitim. BPE/1B-token ölçeğine kendiliğinden aktarılmaz. `gpt`'nin bu ölçekte conv'un gerisinde kalması da bunun küçük-ölçek bir rejim olduğunu düşündürüyor (bu ablasyonda test edilmedi).
+
+### 4. Diğer notlar
+- `α` ve `p_scale`, causal modda `p` scale-normalize edildiği için birbirinin yerine geçen iki skaler. Checkpoint/ablasyon uyumu için kaldırılmadı.
+- Kütüphanedeki `FluidLayer` artık `W_q`/`W_k` taşıyor; "katman başı yalnızca 4 skaler" iddiası exp10'un eski katmanı için geçerli, güncel katman için değil.
+- Legacy davranış: `FluidLayer(pressure_norm="global")` (yalnızca yeniden üretim/ablasyon için).
+
+```bash
+pip install -r requirements-dev.txt && pytest          # nedensellik testleri
+python experiments/25_conv_ablation.py --seeds 42 43   # ablasyon (~20 dk, GTX 1650)
+```
 
 ---
 
@@ -408,7 +460,7 @@ Bu bir **residual bağlantıdır** (ResNet katmanı ile özdeştir). PyTorch aut
 
 - `∇·u ≠ 0` olmasına izin verilir
 - `p` basınç alanı, `u`'yu divergence-free alt uzayına **proje etmez**
-- `p` yalnızca global bir **coupling sinyali** olarak kullanılır: advection'ın lokal ıraksama bilgisi spektral çözümle tüm tokenlar arasında yayılır
+- `p` bir **coupling sinyali** olarak kullanılır. Non-causal modda advection'ın ıraksaması spektral çözümle tüm dizide yayılır; causal modda ise yerel bir stencil'e iner (bkz. Erratum)
 
 Bu tercih iki somut avantaj sağlar:
 
@@ -476,6 +528,8 @@ FLOP tasarrufu ≈ %44  (teorik, MHA O(L²D) vs NS O(LD))
 ```
 
 > FluidLM'in avantajı parametre verimliliğidir: MHA (≈28M param/katman) yerine 4 skaler fiziksel parametre (48 param toplam) kullanıyor.
+>
+> ⚠️ Bu tablo exp10'un kendi katmanı için geçerli (4 skaler, W_q/W_k yok) ve exp10 sızıntılı spektral basınç kullanıyor — sonuç doğrulanmış sayılmamalı. Kütüphanedeki güncel `FluidLayer` içerik-bağımlı hız için `W_q`/`W_k` de taşıyor (d=768'de katman başına ~147K parametre), yani "yalnızca 4 skaler" artık doğru değil.
 
 ### FLOP ve Throughput Analizi
 
